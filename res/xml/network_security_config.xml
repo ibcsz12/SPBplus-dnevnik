@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Доверяем только системным корням и корню Минцифры; пользовательские сертификаты не принимаем. -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/russian_trusted_root_ca" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- API дневника и шлюз ESA используют цепочку Let's Encrypt (ISRG Root X1). -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">dnevnik2.petersburgedu.ru</domain>
+        <domain includeSubdomains="true">esa.petersburgedu.ru</domain>
+        <trust-anchors>
+            <certificates src="@raw/isrg_root_x1" />
+            <certificates src="@raw/russian_trusted_root_ca" />
+        </trust-anchors>
+    </domain-config>
+
+    <!-- Страница входа Госуслуг использует GlobalSign Root CA - R3. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">esia.gosuslugi.ru</domain>
+        <trust-anchors>
+            <certificates src="@raw/globalsign_root_r3" />
+            <certificates src="@raw/russian_trusted_root_ca" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

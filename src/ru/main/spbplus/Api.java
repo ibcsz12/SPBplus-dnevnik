@@ -10,14 +10,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
-
-import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 
 public class Api {
     public static final String BASE = "https://dnevnik2.petersburgedu.ru/";
@@ -37,25 +31,19 @@ public class Api {
         }
     }
 
+    public static class HttpException extends Exception {
+        public final int status;
+
+        public HttpException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
+
     static {
-        // 1. Принудительный IPv4: исправляет бесконечные зависания на Wi-Fi
+        // Принудительный IPv4: исправляет бесконечные зависания на Wi-Fi
         System.setProperty("java.net.preferIPv4Stack", "true");
         System.setProperty("java.net.preferIPv6Addresses", "false");
-
-        // 2. Доверие к сертификатам Минцифры
-        try {
-            TrustManager[] trustAll = new TrustManager[]{
-                new X509TrustManager() {
-                    public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[]{}; }
-                    public void checkClientTrusted(X509Certificate[] certs, String authType) {}
-                    public void checkServerTrusted(X509Certificate[] certs, String authType) {}
-                }
-            };
-            SSLContext sc = SSLContext.getInstance("TLS");
-            sc.init(null, trustAll, new java.security.SecureRandom());
-            HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
-            HttpsURLConnection.setDefaultHostnameVerifier((hostname, session) -> true);
-        } catch (Exception ignored) {}
     }
 
     public Api(String token) {
@@ -200,11 +188,12 @@ public class Api {
         try {
             root = new JSONObject(text);
         } catch (Exception e) {
-            throw new Exception("HTTP " + code + ": " + (text.length() > 200 ? text.substring(0, 200) : text));
+            String snippet = text.length() > 200 ? text.substring(0, 200) : text;
+            throw new HttpException(code, "HTTP " + code + ": " + snippet);
         }
 
         if (code >= 400) {
-            throw new Exception("HTTP " + code + ": " + root);
+            throw new HttpException(code, "HTTP " + code + ": " + root);
         }
 
         JSONObject data = root.optJSONObject("data");

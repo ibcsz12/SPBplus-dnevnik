@@ -35,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class DiaryActivity extends Activity {
     private static final int TAB_SUMMARY = 0;
@@ -48,6 +49,7 @@ public class DiaryActivity extends Activity {
 
     private Api api;
     private SharedPreferences prefs;
+    private final AtomicBoolean authRedirectStarted = new AtomicBoolean(false);
     private List<String> educationIds = new ArrayList<>();
     private final Calendar currentDay = Calendar.getInstance();
 
@@ -83,7 +85,7 @@ public class DiaryActivity extends Activity {
         String token = prefs.getString("token", null);
         darkMode = prefs.getBoolean("dark_mode", false);
 
-        if (token == null || !token.startsWith("eyJ")) {
+        if (!TokenUtils.isUsable(token)) {
             redirectToLogin();
             return;
         }
@@ -141,7 +143,7 @@ public class DiaryActivity extends Activity {
         adapter = new LessonAdapter(this);
         listView.setAdapter(adapter);
 
-        btnLogout.setOnClickListener(v -> redirectToLogin());
+        btnLogout.setOnClickListener(v -> redirectToLogin(true));
         btnRefresh.setOnClickListener(v -> reloadCurrentTab());
 
         btnHeaderSettings.setOnClickListener(v -> {
@@ -432,9 +434,18 @@ public class DiaryActivity extends Activity {
     }
 
     private void redirectToLogin() {
-        prefs.edit().remove("token").apply();
+        redirectToLogin(false);
+    }
+
+    private void redirectToLogin(boolean clearWebSession) {
+        String staleToken = prefs.getString("token", null);
+        prefs.edit().remove("token").remove("token_time").apply();
         Intent intent = new Intent(this, LoginActivity.class);
         intent.putExtra("force_relogin", true);
+        intent.putExtra("clear_session", clearWebSession);
+        if (staleToken != null) {
+            intent.putExtra("bad_token", staleToken);
+        }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
         startActivity(intent);
         finish();
@@ -581,26 +592,36 @@ public class DiaryActivity extends Activity {
         String prevFrom = prevDateStr + " 00:00:00";
         String prevTo = prevDateStr + " 23:59:59";
 
+        // 401 не глотаем — иначе протухший токен оставит пустой экран без перелогина.
+        // Остальные ошибки (сеть, 5xx) по-прежнему допускают fallback на D-7.
         // 1. Расписание и уроки на день
         JSONArray schedItems = null;
         try {
             schedItems = api.schedule(educationIds, from, to).optJSONArray("items");
+        } catch (Api.HttpException e) {
+            if (e.status == 401) throw e;
         } catch (Exception ignored) {}
 
         JSONArray lessonItems = null;
         try {
             lessonItems = api.homework(educationIds, from, to).optJSONArray("items");
+        } catch (Api.HttpException e) {
+            if (e.status == 401) throw e;
         } catch (Exception ignored) {}
 
         // 2. Расписание и уроки на прошлую неделю (D - 7)
         JSONArray prevSchedItems = null;
         try {
             prevSchedItems = api.schedule(educationIds, prevFrom, prevTo).optJSONArray("items");
+        } catch (Api.HttpException e) {
+            if (e.status == 401) throw e;
         } catch (Exception ignored) {}
 
         JSONArray prevLessonItems = null;
         try {
             prevLessonItems = api.homework(educationIds, prevFrom, prevTo).optJSONArray("items");
+        } catch (Api.HttpException e) {
+            if (e.status == 401) throw e;
         } catch (Exception ignored) {}
 
         // Индексация проведенных уроков
@@ -1240,16 +1261,23 @@ public class DiaryActivity extends Activity {
         return sb.toString();
     }
 
+    private static boolean isUnauthorized(Throwable e) {
+        if (e instanceof Api.HttpException) {
+            return ((Api.HttpException) e).status == 401;
+        }
+        String msg = e.getMessage();
+        return msg != null && msg.contains("HTTP 401");
+    }
+
     private void handleError(Exception e) {
         runOnUiThread(() -> {
             setLoading(false);
-            if (e.getMessage() != null && e.getMessage().contains("401")) {
-                long tokenTime = prefs.getLong("token_time", 0);
-                if (System.currentTimeMillis() - tokenTime < 15000) {
-                    Toast.makeText(this, "Сервер обновляет данные. Нажмите '↻'", Toast.LENGTH_SHORT).show();
-                    return;
+            if (isUnauthorized(e)) {
+                // Несколько параллельных запросов могут получить 401 одновременно —
+                // на экран входа уходим ровно один раз.
+                if (authRedirectStarted.compareAndSet(false, true)) {
+                    redirectToLogin();
                 }
-                redirectToLogin();
                 return;
             }
             Toast.makeText(this, "Ошибка: " + e.getMessage(), Toast.LENGTH_SHORT).show();

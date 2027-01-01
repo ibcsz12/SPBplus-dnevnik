@@ -17,6 +17,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -29,9 +30,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public class LoginActivity extends Activity {
     private static final String TAG = "DnevnikLogin";
+    private static final String DNEVNIK_URL = "https://dnevnik2.petersburgedu.ru";
     private final Api api = new Api(null);
     private SharedPreferences prefs;
     private final AtomicBoolean isFinished = new AtomicBoolean(false);
+    private String badToken;
 
     private WebView web;
     private ProgressBar progressBar;
@@ -47,12 +50,27 @@ public class LoginActivity extends Activity {
         prefs = getSharedPreferences("dnevnik", MODE_PRIVATE);
 
         boolean forceRelogin = getIntent().getBooleanExtra("force_relogin", false);
+        boolean clearSession = getIntent().getBooleanExtra("clear_session", false);
         String savedToken = prefs.getString("token", null);
+        badToken = getIntent().getStringExtra("bad_token");
+        if (badToken == null) badToken = savedToken;
+        if (badToken != null) badToken = badToken.trim();
 
-        // Если токен есть в памяти и не запрошен принудительный вход — сразу в оболочку
-        if (!forceRelogin && savedToken != null && savedToken.startsWith("eyJ")) {
+        // Токен из прошлой сессии пускаем дальше только если он ещё не истёк.
+        if (!forceRelogin && TokenUtils.isUsable(savedToken)) {
             openDiary();
             return;
+        }
+        if (savedToken != null) {
+            prefs.edit().remove("token").remove("token_time").apply();
+        }
+
+        if (clearSession) {
+            CookieManager.getInstance().removeAllCookies(value -> {});
+            CookieManager.getInstance().flush();
+            WebStorage.getInstance().deleteAllData();
+        } else {
+            clearStaleDnevnikSession();
         }
 
         FrameLayout root = new FrameLayout(this);
@@ -135,7 +153,6 @@ public class LoginActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 super.onPageStarted(view, url, favicon);
-                Log.d(TAG, "Navigating: " + url);
                 progressBar.setVisibility(View.GONE);
                 tvStatus.setVisibility(View.GONE);
 
@@ -147,7 +164,6 @@ public class LoginActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                Log.d(TAG, "Loaded: " + url);
                 progressBar.setVisibility(View.GONE);
                 tvStatus.setVisibility(View.GONE);
 
@@ -176,16 +192,25 @@ public class LoginActivity extends Activity {
                 }
             }
 
-            @SuppressLint("WebViewClientOnReceivedSslError")
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
-                handler.proceed();
+                // Никакого proceed(): невалидный сертификат — это MITM, соединение рвём.
+                handler.cancel();
+                progressBar.setVisibility(View.GONE);
+                tvStatus.setVisibility(View.VISIBLE);
+                tvStatus.setText("Ошибка проверки сертификата сервера. Соединение отклонено.");
+                btnRetry.setVisibility(View.VISIBLE);
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
-                Log.e(TAG, "WebView error: " + error);
+                if (request != null && request.isForMainFrame() && !isFinished.get()) {
+                    progressBar.setVisibility(View.GONE);
+                    tvStatus.setVisibility(View.VISIBLE);
+                    tvStatus.setText("Не удалось загрузить страницу входа. Проверьте подключение.");
+                    btnRetry.setVisibility(View.VISIBLE);
+                }
             }
         });
 
@@ -199,13 +224,11 @@ public class LoginActivity extends Activity {
         try {
             Uri uri = Uri.parse(url);
             String jwt = uri.getQueryParameter("x-access-token");
-            if (jwt != null && jwt.startsWith("eyJ")) {
-                onTokenFound(jwt);
+            if (jwt != null && onTokenFound(jwt)) {
                 return true;
             }
             String t = uri.getQueryParameter("token");
-            if (t != null && t.startsWith("eyJ")) {
-                onTokenFound(t);
+            if (t != null && onTokenFound(t)) {
                 return true;
             }
         } catch (Exception ignored) {}
@@ -217,8 +240,7 @@ public class LoginActivity extends Activity {
                 int end = url.indexOf("&", start);
                 String jwt = (end == -1) ? url.substring(start) : url.substring(start, end);
                 jwt = Uri.decode(jwt);
-                if (jwt.startsWith("eyJ")) {
-                    onTokenFound(jwt);
+                if (onTokenFound(jwt)) {
                     return true;
                 }
             } catch (Exception ignored) {}
@@ -229,20 +251,40 @@ public class LoginActivity extends Activity {
 
     private void checkCookies() {
         if (isFinished.get()) return;
-        String cookies = CookieManager.getInstance().getCookie("https://dnevnik2.petersburgedu.ru");
+        String cookies = CookieManager.getInstance().getCookie(DNEVNIK_URL);
         if (cookies != null) {
             for (String cookie : cookies.split(";")) {
-                String[] pair = cookie.trim().split("=");
+                String[] pair = cookie.trim().split("=", 2);
                 if (pair.length == 2) {
                     String name = pair[0].trim();
                     String val = pair[1].trim();
-                    if ((name.equalsIgnoreCase("X-JWT-Token") || name.equalsIgnoreCase("token")) && val.startsWith("eyJ")) {
-                        onTokenFound(val);
+                    if ((name.equalsIgnoreCase("X-JWT-Token") || name.equalsIgnoreCase("token"))
+                            && onTokenFound(val)) {
                         return;
                     }
                 }
             }
         }
+    }
+
+    // Убираем старый токен из cookie/localStorage дневника, чтобы после
+    // перелогина WebView не подхватил протухшую сессию по кругу.
+    private void clearStaleDnevnikSession() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String cookies = cm.getCookie(DNEVNIK_URL);
+            if (cookies != null) {
+                for (String cookie : cookies.split(";")) {
+                    int eq = cookie.indexOf('=');
+                    if (eq <= 0) continue;
+                    String name = cookie.substring(0, eq).trim();
+                    if (name.isEmpty()) continue;
+                    cm.setCookie(DNEVNIK_URL, name + "=; Max-Age=0; Path=/");
+                }
+            }
+            cm.flush();
+            WebStorage.getInstance().deleteOrigin(DNEVNIK_URL);
+        } catch (Exception ignored) {}
     }
 
     private void startLogin() {
@@ -255,10 +297,9 @@ public class LoginActivity extends Activity {
         new Thread(() -> {
             try {
                 String url = api.getEsiaLoginUrl();
-                Log.d(TAG, "URL получен: " + url);
                 runOnUiThread(() -> web.loadUrl(url));
             } catch (Exception e) {
-                Log.e(TAG, "Ошибка получения ссылки", e);
+                Log.e(TAG, "Не удалось получить ссылку входа: " + e.getClass().getSimpleName());
                 runOnUiThread(() -> {
                     progressBar.setVisibility(View.GONE);
                     tvStatus.setText("Ошибка сети. Проверьте подключение.\n" + e.getMessage());
@@ -268,17 +309,25 @@ public class LoginActivity extends Activity {
         }).start();
     }
 
-    private void onTokenFound(String token) {
+    private boolean onTokenFound(String token) {
+        if (token == null) return false;
+        String clean = token.trim();
+        // Отсекаем протухший токен, повторно вытащенный из cookie/localStorage,
+        // и тот же самый токен, который только что получил 401 от API.
+        if (!TokenUtils.isUsable(clean)) return false;
+        if (clean.equals(badToken)) return false;
+
         if (isFinished.compareAndSet(false, true)) {
-            Log.d(TAG, "✅ ТОКЕН ПЕРЕХВАЧЕН! ПЕРЕХОД В ОБОЛОЧКУ: " + token.substring(0, 20) + "...");
+            Log.i(TAG, "Токен принят, открываю дневник");
             CookieManager.getInstance().flush();
             prefs.edit()
-                 .putString("token", token)
+                 .putString("token", clean)
                  .putLong("token_time", System.currentTimeMillis())
                  .apply();
 
             runOnUiThread(this::openDiary);
         }
+        return true;
     }
 
     private void openDiary() {
