@@ -24,7 +24,6 @@ echo "[2/7] aapt2 link (манифест + ресурсы + R.java)"
 "$BT/aapt2" link -o build/base.apk -I "$ANDROID_JAR" \
   --manifest AndroidManifest.xml \
   --min-sdk-version 24 --target-sdk-version "$API" \
-  --version-code 1 --version-name 0.1 \
   --java build/gen --auto-add-overlay \
   build/res.zip
 
